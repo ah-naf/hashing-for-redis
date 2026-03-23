@@ -2,3 +2,5 @@ BLOG.md
 node_modules/
 dist/
 build/
+.venv
+media
