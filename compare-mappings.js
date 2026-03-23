@@ -1,8 +1,8 @@
 // compare-mappings.js
 const fs = require('fs');
 
-const old = JSON.parse(fs.readFileSync('mappings-3nodes.json'));
-const newM = JSON.parse(fs.readFileSync('mappings-4nodes.json'));
+const old = JSON.parse(fs.readFileSync('mappings-consistent-3nodes.json'));
+const newM = JSON.parse(fs.readFileSync('mappings-consistent-4nodes.json'));
 
 let moved = 0;
 let stayed = 0;

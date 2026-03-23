@@ -105,9 +105,9 @@ app.get('/mappings', async (req, res) => {
   }
 });
 
-// POST /hash
-app.post('/hash', async (req, res) => {
-  const result = await forwardToCoordinator('POST', '/hash', req.body);
+// DELETE /cache
+app.delete('/cache', async (req, res) => {
+  const result = await forwardToCoordinator('DELETE', '/cache');
   
   if (result.success) {
     res.json(result.data);
@@ -116,9 +116,9 @@ app.post('/hash', async (req, res) => {
   }
 });
 
-// DELETE /cache
-app.delete('/cache', async (req, res) => {
-  const result = await forwardToCoordinator('DELETE', '/cache');
+// GET /ring (New endpoint for Lab 2)
+app.get('/ring', async (req, res) => {
+  const result = await forwardToCoordinator('GET', '/ring');
   
   if (result.success) {
     res.json(result.data);
@@ -154,7 +154,7 @@ app.get('/', async (req, res) => {
       'GET /stats': 'Get cache statistics',
       'GET /distribution': 'See key distribution',
       'GET /mappings': 'Get all key-to-node mappings',
-      'POST /hash': 'Get hash for a key (body: { key })',
+      'GET /ring': 'Visualize the hash ring',
       'GET /health': 'Health check'
     }
   });

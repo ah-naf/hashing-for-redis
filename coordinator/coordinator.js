@@ -1,5 +1,5 @@
 const express = require('express');
-const ModuloHashRing = require('./ModuloHashRing');
+const ConsistentHashRing = require('./ConsistentHashRing');
 
 const app = express();
 app.use(express.json());
@@ -14,7 +14,7 @@ const parseRedisNodes = () => {
 };
 
 const redisNodes = parseRedisNodes();
-const cacheRing = new ModuloHashRing(redisNodes);
+const cacheRing = new ConsistentHashRing(redisNodes);
 
 // Initialize Redis connections
 (async () => {
@@ -156,27 +156,20 @@ app.get('/mappings', async (req, res) => {
   }
 });
 
-// POST /hash
-app.post('/hash', (req, res) => {
-  const { key } = req.body;
-
-  if (!key) {
-    return res.status(400).json({
+app.get('/ring', (req, res) => {
+  try {
+    const visualization = cacheRing.visualizeRing();
+    res.json({
+      hashSpace: cacheRing.hashSpace,
+      nodeCount: cacheRing.nodeCount,
+      ring: visualization
+    });
+  } catch (error) {
+    res.status(500).json({
       success: false,
-      error: 'Key is required'
+      error: error.message
     });
   }
-
-  const hash = cacheRing.hashFunction(key);
-  const nodeIndex = cacheRing.getNodeIndex(key);
-
-  res.json({
-    key: key,
-    hash: hash,
-    nodeIndex: nodeIndex,
-    nodeName: `cache_node_${nodeIndex}`,
-    calculation: `${hash} % ${cacheRing.nodeCount} = ${nodeIndex}`
-  });
 });
 
 // DELETE /cache
@@ -218,7 +211,7 @@ app.get('/', (req, res) => {
       'GET /stats': 'Get cache statistics',
       'GET /distribution': 'See key distribution',
       'GET /mappings': 'Get all key-to-node mappings',
-      'POST /hash': 'Get hash for a key (body: { key })',
+      'GET /ring': 'Visualize the hash ring',
       'GET /health': 'Health check'
     }
   });
