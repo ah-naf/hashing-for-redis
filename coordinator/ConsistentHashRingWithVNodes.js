@@ -1,18 +1,22 @@
 const crypto = require('crypto');
 const redis = require('redis');
 
-class ConsistentHashRing {
-  constructor(redisNodes) {
+class ConsistentHashRingWithVNodes {
+  constructor(redisNodes, virtualNodes=150) {
     this.hashSpace = Math.pow(2, 32); // 4,294,967,296 positions
     this.nodeCount = redisNodes.length;
+    this.virtualNodes = virtualNodes
     
     // Store node positions and Redis clients
     this.ring = new Map();        // position -> node name
     this.nodes = new Map();       // node name -> { id, client, host, port }
     this.sortedKeys = [];         // sorted array of positions
+    this.virtualNodeMap = new Map(); // node name -> [virtual positions]
     
-    console.log(`[ConsistentHashRing] Initializing with ${this.nodeCount} Redis nodes`);
-    console.log(`[ConsistentHashRing] Hash space: 0 to ${this.hashSpace - 1}`);
+    console.log(`[VNodeHashRing] Initializing with ${this.nodeCount} Redis nodes`);
+    console.log(`[VNodeHashRing] Virtual nodes per node: ${this.virtualNodeCount}`);
+    console.log(`[VNodeHashRing] Total virtual nodes: ${this.nodeCount * this.virtualNodeCount}`);
+    console.log(`[VNodeHashRing] Hash space: 0 to ${this.hashSpace - 1}`);
     
     // Create Redis clients and add to ring
     redisNodes.forEach((nodeConfig, index) => {
@@ -49,11 +53,11 @@ class ConsistentHashRing {
     });
 
     client.on('error', (err) => {
-      console.error(`[ConsistentHashRing] Redis error on ${nodeName}:`, err);
+      console.error(`[VNodeHashRing] Redis error on ${nodeName}:`, err);
     });
 
     client.on('connect', () => {
-      console.log(`[ConsistentHashRing] Connected to ${nodeName} at ${nodeConfig.host}:${nodeConfig.port}`);
+      console.log(`[VNodeHashRing] Connected to ${nodeName} at ${nodeConfig.host}:${nodeConfig.port}`);
     });
 
     // Store node information
@@ -65,24 +69,29 @@ class ConsistentHashRing {
       client: client
     });
 
-    // Calculate position on the ring
-    const position = this.hashFunction(nodeName);
-    
-    // Check for collision (unlikely but possible)
-    if (this.ring.has(position)) {
-      console.warn(`[ConsistentHashRing] Collision at position ${position} for ${nodeName}`);
-      // In production, you'd handle this by rehashing with a salt
-      return;
+    const virtualPositions = []
+
+    for(let i = 0; i < this.virtualNodes; i++) {
+      const virtualNodeName = `${nodeName}:vnode${i}`
+
+      let position = this.hashFunction(virtualNodeName);
+
+      // Handle collisions (rare but possible)
+      // Simply increment position until we find an empty spot
+      while(this.ring.has(position)) {
+        position = (position + 1) % this.hashSpace;
+      }
+
+      this.ring.set(position, nodeName);
+      virtualPositions.push(position);
+
+      this.sortedKeys.push(position)
     }
-    
-    // Add to ring
-    this.ring.set(position, nodeName);
-    
-    // Add to sorted keys and keep sorted
-    this.sortedKeys.push(position);
+
     this.sortedKeys.sort((a, b) => a - b);
-    
-    console.log(`[ConsistentHashRing] Added ${nodeName} at position ${position}`);
+    this.virtualNodeMap.set(nodeName, virtualPositions);
+
+    console.log(`[VNodeHashRing] Added ${nodeName} with ${virtualPositions.length} virtual nodes`);
   }
 
   /**
@@ -94,32 +103,26 @@ class ConsistentHashRing {
       throw new Error(`Node ${nodeName} not found`);
     }
 
-    // Find the position of this node
-    let position = null;
-    for (let [pos, name] of this.ring.entries()) {
-      if (name === nodeName) {
-        position = pos;
-        break;
-      }
+    const virtualPositions = this.virtualNodeMap.get(nodeName);
+    if(!virtualPositions) {
+      throw new Error(`Virtual positions for ${nodeName} not found`);
     }
 
-    if (position === null) {
-      throw new Error(`Position for ${nodeName} not found on ring`);
-    }
+    virtualPositions.forEach(position => {
+      this.ring.delete(position);
+    })
 
-    // Disconnect Redis client
+    // Remove from sorted keys
+    this.sortedKeys = this.sortedKeys.filter(
+      pos => !virtualPositions.includes(pos)
+    );
+
     await nodeInfo.client.quit();
 
-    // Remove from ring
-    this.ring.delete(position);
-    
-    // Remove from sorted keys
-    this.sortedKeys = this.sortedKeys.filter(k => k !== position);
-    
-    // Remove from nodes
+    this.virtualNodeMap.delete(nodeName);
     this.nodes.delete(nodeName);
-    
-    console.log(`[ConsistentHashRing] Removed ${nodeName} from position ${position}`);
+
+    console.log(`[VNodeHashRing] Removed ${nodeName} and its ${virtualPositions.length} virtual nodes`);
   }
 
   /**
@@ -151,29 +154,31 @@ class ConsistentHashRing {
       left = 0;
     }
 
-    const nodePosition = this.sortedKeys[left];
-    const nodeName = this.ring.get(nodePosition);
-    return this.nodes.get(nodeName);
+    const virtualNodePosition = this.sortedKeys[left];
+
+    const physicalNodeName = this.ring.get(virtualNodePosition);
+
+    return this.nodes.get(physicalNodeName)
   }
 
   /**
    * Connect all Redis clients
    */
   async connect() {
-    console.log('[ConsistentHashRing] Connecting to all Redis nodes...');
+    console.log('[VNodeHashRing] Connecting to all Redis nodes...');
     const connectPromises = Array.from(this.nodes.values()).map(node => node.client.connect());
     await Promise.all(connectPromises);
-    console.log('[ConsistentHashRing] All Redis nodes connected');
+    console.log('[VNodeHashRing] All Redis nodes connected');
   }
 
   /**
    * Disconnect all Redis clients
    */
   async disconnect() {
-    console.log('[ConsistentHashRing] Disconnecting from all Redis nodes...');
+    console.log('[VNodeHashRing] Disconnecting from all Redis nodes...');
     const disconnectPromises = Array.from(this.nodes.values()).map(node => node.client.quit());
     await Promise.all(disconnectPromises);
-    console.log('[ConsistentHashRing] All Redis nodes disconnected');
+    console.log('[VNodeHashRing] All Redis nodes disconnected');
   }
 
   /**
@@ -198,7 +203,7 @@ class ConsistentHashRing {
         hash: this.hashFunction(key)
       };
     } catch (error) {
-      console.error(`[ConsistentHashRing] SET error on ${node.name}:`, error);
+      console.error(`[VNodeHashRing] SET error on ${node.name}:`, error);
       return {
         success: false,
         node: node.name,
@@ -244,7 +249,7 @@ class ConsistentHashRing {
         value: parsedValue
       };
     } catch (error) {
-      console.error(`[ConsistentHashRing] GET error on ${node.name}:`, error);
+      console.error(`[VNodeHashRing] GET error on ${node.name}:`, error);
       return {
         success: false,
         node: node.name,
@@ -271,7 +276,7 @@ class ConsistentHashRing {
         key: key
       };
     } catch (error) {
-      console.error(`[ConsistentHashRing] DELETE error on ${node.name}:`, error);
+      console.error(`[VNodeHashRing] DELETE error on ${node.name}:`, error);
       return {
         success: false,
         node: node.name,
@@ -316,7 +321,7 @@ class ConsistentHashRing {
             hitRate: `${hitRate}%`
           };
         } catch (error) {
-          console.error(`[ConsistentHashRing] Stats error on ${node.name}:`, error);
+          console.error(`[VNodeHashRing] Stats error on ${node.name}:`, error);
           return {
             nodeId: node.id,
             nodeName: node.name,
@@ -384,7 +389,7 @@ class ConsistentHashRing {
             });
           });
         } catch (error) {
-          console.error(`[ConsistentHashRing] Keys error on ${node.name}:`, error);
+          console.error(`[VNodeHashRing] Keys error on ${node.name}:`, error);
         }
       })
     );
@@ -432,13 +437,13 @@ class ConsistentHashRing {
       Array.from(this.nodes.values()).map(async (node) => {
         try {
           await node.client.flushDb();
-          console.log(`[ConsistentHashRing] Cleared ${node.name}`);
+          console.log(`[VNodeHashRing] Cleared ${node.name}`);
         } catch (error) {
-          console.error(`[ConsistentHashRing] Clear error on ${node.name}:`, error);
+          console.error(`[VNodeHashRing] Clear error on ${node.name}:`, error);
         }
       })
     );
   }
 }
 
-module.exports = ConsistentHashRing;
+module.exports = ConsistentHashRingWithVNodes;

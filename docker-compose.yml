@@ -32,16 +32,16 @@ services:
     networks:
       - cache-network
   
-  redis-node-3:
-    image: redis:latest
-    container_name: redis-node-3
-    ports:
-      - "6383:6379"
-    command: redis-server --appendonly yes
-    volumes:
-      - redis-node-3-data:/data
-    networks:
-      - cache-network
+  # redis-node-3:
+  #   image: redis:latest
+  #   container_name: redis-node-3
+  #   ports:
+  #     - "6383:6379"
+  #   command: redis-server --appendonly yes
+  #   volumes:
+  #     - redis-node-3-data:/data
+  #   networks:
+  #     - cache-network
   
   coordinator:
     build: ./coordinator
@@ -50,12 +50,12 @@ services:
       - "3001:3001"
     environment:
       - NODE_ENV=production
-      - REDIS_NODES=redis-node-0:6379,redis-node-1:6379,redis-node-2:6379, redis-node-3:6379
+      - REDIS_NODES=redis-node-0:6379,redis-node-1:6379,redis-node-2:6379
     depends_on:
       - redis-node-0
       - redis-node-1
       - redis-node-2
-      - redis-node-3
+      # - redis-node-3
     networks:
       - cache-network
     restart: unless-stopped
@@ -78,7 +78,7 @@ volumes:
   redis-node-0-data:
   redis-node-1-data:
   redis-node-2-data:
-  redis-node-3-data:
+  # redis-node-3-data:
 
 networks:
   cache-network:

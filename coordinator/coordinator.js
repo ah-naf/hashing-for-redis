@@ -1,5 +1,5 @@
 const express = require('express');
-const ConsistentHashRing = require('./ConsistentHashRing');
+const ConsistentHashRingWithVNodes = require('./ConsistentHashRingWithVNodes');
 
 const app = express();
 app.use(express.json());
@@ -14,7 +14,7 @@ const parseRedisNodes = () => {
 };
 
 const redisNodes = parseRedisNodes();
-const cacheRing = new ConsistentHashRing(redisNodes);
+const cacheRing = new ConsistentHashRingWithVNodes(redisNodes);
 
 // Initialize Redis connections
 (async () => {
