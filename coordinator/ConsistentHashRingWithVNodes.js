@@ -2,23 +2,23 @@ const crypto = require('crypto');
 const redis = require('redis');
 
 class ConsistentHashRingWithVNodes {
-  constructor(redisNodes, virtualNodes=150) {
+  constructor(redisNodes, virtualNodeCount = 150) {
     this.hashSpace = Math.pow(2, 32); // 4,294,967,296 positions
     this.nodeCount = redisNodes.length;
-    this.virtualNodes = virtualNodes
+    this.virtualNodeCount = virtualNodeCount;
     
-    // Store node positions and Redis clients
-    this.ring = new Map();        // position -> node name
-    this.nodes = new Map();       // node name -> { id, client, host, port }
-    this.sortedKeys = [];         // sorted array of positions
-    this.virtualNodeMap = new Map(); // node name -> [virtual positions]
+    // Store mappings
+    this.ring = new Map();              // position -> physical node name
+    this.nodes = new Map();             // node name -> { id, client, host, port }
+    this.sortedKeys = [];               // sorted array of all virtual node positions
+    this.virtualNodeMap = new Map();    // node name -> [virtual positions]
     
     console.log(`[VNodeHashRing] Initializing with ${this.nodeCount} Redis nodes`);
     console.log(`[VNodeHashRing] Virtual nodes per node: ${this.virtualNodeCount}`);
     console.log(`[VNodeHashRing] Total virtual nodes: ${this.nodeCount * this.virtualNodeCount}`);
     console.log(`[VNodeHashRing] Hash space: 0 to ${this.hashSpace - 1}`);
     
-    // Create Redis clients and add to ring
+    // Create Redis clients and add virtual nodes to ring
     redisNodes.forEach((nodeConfig, index) => {
       this.addNode(index, nodeConfig);
     });
@@ -39,7 +39,7 @@ class ConsistentHashRingWithVNodes {
   }
 
   /**
-   * Add a Redis node to the ring
+   * Add a Redis node with virtual nodes to the ring
    */
   addNode(id, nodeConfig) {
     const nodeName = `cache_node_${id}`;
@@ -69,33 +69,38 @@ class ConsistentHashRingWithVNodes {
       client: client
     });
 
-    const virtualPositions = []
-
-    for(let i = 0; i < this.virtualNodes; i++) {
-      const virtualNodeName = `${nodeName}:vnode${i}`
-
+    // Create virtual nodes
+    const virtualPositions = [];
+    
+    for (let i = 0; i < this.virtualNodeCount; i++) {
+      const virtualNodeName = `${nodeName}:vnode${i}`;
       let position = this.hashFunction(virtualNodeName);
-
+      
       // Handle collisions (rare but possible)
       // Simply increment position until we find an empty spot
-      while(this.ring.has(position)) {
+      while (this.ring.has(position)) {
         position = (position + 1) % this.hashSpace;
       }
-
+      
+      // Add virtual node to ring (maps to physical node)
       this.ring.set(position, nodeName);
       virtualPositions.push(position);
-
-      this.sortedKeys.push(position)
+      
+      // Add to sorted keys
+      this.sortedKeys.push(position);
     }
-
+    
+    // Keep sorted keys sorted
     this.sortedKeys.sort((a, b) => a - b);
+    
+    // Store virtual positions for this physical node
     this.virtualNodeMap.set(nodeName, virtualPositions);
-
+    
     console.log(`[VNodeHashRing] Added ${nodeName} with ${virtualPositions.length} virtual nodes`);
   }
 
   /**
-   * Remove a Redis node from the ring
+   * Remove a Redis node (and all its virtual nodes) from the ring
    */
   async removeNode(nodeName) {
     const nodeInfo = this.nodes.get(nodeName);
@@ -103,30 +108,40 @@ class ConsistentHashRingWithVNodes {
       throw new Error(`Node ${nodeName} not found`);
     }
 
+    // Get all virtual positions for this node
     const virtualPositions = this.virtualNodeMap.get(nodeName);
-    if(!virtualPositions) {
+    if (!virtualPositions) {
       throw new Error(`Virtual positions for ${nodeName} not found`);
     }
 
+    // Remove all virtual nodes from the ring
     virtualPositions.forEach(position => {
       this.ring.delete(position);
-    })
+    });
 
     // Remove from sorted keys
     this.sortedKeys = this.sortedKeys.filter(
       pos => !virtualPositions.includes(pos)
     );
 
+    // Disconnect Redis client
     await nodeInfo.client.quit();
 
+    // Clean up
     this.virtualNodeMap.delete(nodeName);
     this.nodes.delete(nodeName);
-
+    
     console.log(`[VNodeHashRing] Removed ${nodeName} and its ${virtualPositions.length} virtual nodes`);
   }
 
   /**
-   * Find the Redis node responsible for a key using binary search
+   * Find the physical Redis node for a key
+   * 
+   * Process:
+   * 1. Hash the key to get its position
+   * 2. Binary search to find the first virtual node >= key position
+   * 3. Look up which physical node owns that virtual node
+   * 4. Return the physical Redis node
    */
   getNodeForKey(key) {
     if (this.sortedKeys.length === 0) {
@@ -136,7 +151,7 @@ class ConsistentHashRingWithVNodes {
     // Hash the key to find its position
     const keyPosition = this.hashFunction(key);
     
-    // Binary search for the first node >= keyPosition
+    // Binary search for the first virtual node >= keyPosition
     let left = 0;
     let right = this.sortedKeys.length;
 
@@ -154,11 +169,14 @@ class ConsistentHashRingWithVNodes {
       left = 0;
     }
 
+    // Get the virtual node position
     const virtualNodePosition = this.sortedKeys[left];
-
+    
+    // Map virtual node to physical node
     const physicalNodeName = this.ring.get(virtualNodePosition);
-
-    return this.nodes.get(physicalNodeName)
+    
+    // Return the physical Redis node
+    return this.nodes.get(physicalNodeName);
   }
 
   /**
@@ -310,6 +328,9 @@ class ConsistentHashRingWithVNodes {
           const total = hits + misses;
           const hitRate = total > 0 ? ((hits / total) * 100).toFixed(2) : '0.00';
 
+          // Count virtual nodes for this physical node
+          const virtualNodeCount = this.virtualNodeMap.get(node.name)?.length || 0;
+
           return {
             nodeId: node.id,
             nodeName: node.name,
@@ -318,7 +339,8 @@ class ConsistentHashRingWithVNodes {
             keys: keyCount,
             hits: hits,
             misses: misses,
-            hitRate: `${hitRate}%`
+            hitRate: `${hitRate}%`,
+            virtualNodes: virtualNodeCount
           };
         } catch (error) {
           console.error(`[VNodeHashRing] Stats error on ${node.name}:`, error);
@@ -344,6 +366,8 @@ class ConsistentHashRingWithVNodes {
       nodeCount: this.nodes.size,
       totalKeys: totalKeys,
       overallHitRate: `${overallHitRate}%`,
+      virtualNodesPerNode: this.virtualNodeCount,
+      totalVirtualNodes: this.sortedKeys.length,
       nodes: nodeStats
     };
   }
@@ -358,6 +382,7 @@ class ConsistentHashRingWithVNodes {
       nodeId: node.nodeId,
       nodeName: node.nodeName,
       keyCount: node.keys || 0,
+      virtualNodes: node.virtualNodes || 0,
       percentage: 0
     }));
 
@@ -398,35 +423,50 @@ class ConsistentHashRingWithVNodes {
   }
 
   /**
-   * Visualize the ring (for debugging)
+   * Visualize the ring with virtual nodes
    */
   visualizeRing() {
-    const visualization = [];
+    // Group virtual nodes by physical node
+    const nodeRanges = new Map();
     
     this.sortedKeys.forEach((position, index) => {
-      const nodeName = this.ring.get(position);
+      const physicalNodeName = this.ring.get(position);
       const nextPosition = this.sortedKeys[(index + 1) % this.sortedKeys.length];
       
-      // Calculate the range this node covers
+      // Calculate range for this virtual node
       let range;
       if (nextPosition > position) {
         range = nextPosition - position;
       } else {
-        // Wrap around case
         range = (this.hashSpace - position) + nextPosition;
       }
       
+      // Add to physical node's total range
+      if (!nodeRanges.has(physicalNodeName)) {
+        nodeRanges.set(physicalNodeName, 0);
+      }
+      nodeRanges.set(physicalNodeName, nodeRanges.get(physicalNodeName) + range);
+    });
+
+    // Calculate percentages
+    const visualization = [];
+    nodeRanges.forEach((range, nodeName) => {
       const percentage = (range / this.hashSpace * 100).toFixed(2);
+      const virtualNodeCount = this.virtualNodeMap.get(nodeName)?.length || 0;
       
       visualization.push({
-        position: position,
         nodeName: nodeName,
+        virtualNodes: virtualNodeCount,
         rangeSize: range,
         percentage: percentage + '%'
       });
     });
 
-    return visualization;
+    return {
+      totalVirtualNodes: this.sortedKeys.length,
+      virtualNodesPerPhysicalNode: this.virtualNodeCount,
+      physicalNodes: visualization
+    };
   }
 
   /**
